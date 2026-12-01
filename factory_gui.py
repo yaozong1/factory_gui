@@ -77,6 +77,13 @@ def extract_json_blocks(buf: str):
     return blocks
 
 
+# plusV2 新治具: VBAT = AMS1117-ADJ 4.0V - SS14，实测约 3.9V
+# IBL = VBAT x 330k/(100k+330k) ≈ 2.99V；窗口对应 VBAT ≈ 3.6~4.1V
+# IBL 只由 DUT 自测(IO2)判定；治具 R65 DNP，GUI 不再显示 AI8
+IBL_MIN_MV = 2750
+IBL_MAX_MV = 3150
+
+
 @dataclass
 class SelftestResult:
     eg915_ok: bool = False
@@ -84,15 +91,19 @@ class SelftestResult:
     eg915_iccid: str = ""
     motion_ok: bool = False
     motion_mag: float = 0.0
-    rs485_pass: bool = False
-    rs485_written: int = -1
-    rs485_rx_bytes: int = 0
     can_pass: bool = False
     can_state: int = -1
     gnss_ok: bool = False
     gnss_bytes: int = 0
-    battery_ok: bool = False
-    battery_v: float = 0.0
+    # plusV2: 外置 W25Q128 SPI Flash
+    flash_pass: bool = False
+    flash_jedec: str = ""
+    # plusV2: LID 仅信息显示；TAMPER 环路测试参与 PASS 判定（T6 在治具侧判定）
+    lid_level: int = -1
+    tamper_level: int = -1
+    tamper_tested: bool = False
+    tamper_pass: bool = False
+    t6_tested: bool = False
     ibl_mv: int = 0
     ibl_pass: bool = False
     ign_tested: bool = False
@@ -103,12 +114,12 @@ class SelftestResult:
         return all([
             self.eg915_ok,
             self.motion_ok,
-            self.rs485_pass,
             self.can_pass,
             self.gnss_ok,
-            self.battery_ok,
+            self.flash_pass,
             self.ibl_pass,  # 添加IBL到overall判断
             self.ign_pass,  # 添加IGN到overall判断
+            self.tamper_pass,  # plusV2: TAMPER 环路（治具 IO7 翻转，DUT IO8 检测）
         ])
 
 
@@ -191,7 +202,7 @@ class ProgressSignals(QObject):
 class FactoryGUI(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("PE-Board Factory GUI (Preview)")
+        self.setWindowTitle("Roam Edge plusV2 Factory GUI")
         # ?????????
         self.resize(980, 680)
 
@@ -424,13 +435,6 @@ class FactoryGUI(QMainWindow):
         panel.addWidget(self.lbl_motion_mag, r, 2)
         r += 1
 
-        self.lbl_rs485 = StatusLabel("-")
-        self.lbl_rs485_info = QLabel("-")
-        panel.addWidget(QLabel("RS485"), r, 0)
-        panel.addWidget(self.lbl_rs485, r, 1)
-        panel.addWidget(self.lbl_rs485_info, r, 2)
-        r += 1
-
         self.lbl_can = StatusLabel("-")
         self.lbl_can_info = QLabel("-")
         panel.addWidget(QLabel("CAN"), r, 0)
@@ -445,11 +449,12 @@ class FactoryGUI(QMainWindow):
         panel.addWidget(self.lbl_gnss_info, r, 2)
         r += 1
 
-        self.lbl_bat = StatusLabel("-")
-        self.lbl_bat_v = QLabel("V=0.00V")
-        panel.addWidget(QLabel("EBL"), r, 0)
-        panel.addWidget(self.lbl_bat, r, 1)
-        panel.addWidget(self.lbl_bat_v, r, 2)
+        # plusV2: 外置 SPI Flash (W25Q128)
+        self.lbl_flash = StatusLabel("-")
+        self.lbl_flash_info = QLabel("-")
+        panel.addWidget(QLabel("EXT Flash"), r, 0)
+        panel.addWidget(self.lbl_flash, r, 1)
+        panel.addWidget(self.lbl_flash_info, r, 2)
         r += 1
 
         self.lbl_ign = StatusLabel("-")
@@ -462,7 +467,27 @@ class FactoryGUI(QMainWindow):
         panel.addWidget(self.lbl_im, r, 1)
         r += 1
 
-        # IBL (IO2) display: show numeric voltage and PASS/FAIL based on 2530mV ?5%
+        # plusV2: TAMPER 环路（治具 IO7 -> 2N7002 翻转 J8.9，DUT IO8 检测），纳入 OVERALL
+        self.lbl_tamper = StatusLabel("-")
+        self.lbl_tamper_info = QLabel("-")
+        panel.addWidget(QLabel("TAMPER Loop"), r, 0)
+        panel.addWidget(self.lbl_tamper, r, 1)
+        panel.addWidget(self.lbl_tamper_info, r, 2)
+        r += 1
+
+        # plusV2: T6_OUT（DUT IO36 翻转，治具 IO6 检测），纳入 OVERALL
+        self.lbl_t6 = StatusLabel("-")
+        panel.addWidget(QLabel("T6_OUT"), r, 0)
+        panel.addWidget(self.lbl_t6, r, 1)
+        r += 1
+
+        # plusV2: LID 信息项（需人工按 S1，不参与 OVERALL）
+        self.lbl_lid = QLabel("-")
+        panel.addWidget(QLabel("LID (info)"), r, 0)
+        panel.addWidget(self.lbl_lid, r, 1)
+        r += 1
+
+        # IBL (IO2) display: DUT 自测读数，PASS 范围 IBL_MIN_MV ~ IBL_MAX_MV
         self.lbl_ibl = StatusLabel("-")
         self.lbl_ibl_v = QLabel("V=N/A")
         panel.addWidget(QLabel("IBL"), r, 0)
@@ -473,7 +498,7 @@ class FactoryGUI(QMainWindow):
         # ???????????Voltage ????Serial Log ???
         voltage_group = QGroupBox("7-CH Voltage (K10-3U8)")
         voltage_layout = QVBoxLayout()
-        self.volt_table = QTableWidget(7, 3)  # Only 7 channels, ignore AI8(IBL)
+        self.volt_table = QTableWidget(7, 3)  # AI1-AI7 rails（AI8/IBL 不测：治具 R65 DNP，IBL 以 DUT 自测为准）
         self.volt_table.setHorizontalHeaderLabels(["Channel", "Voltage(V)", "Status"])
         # ?????????????????????????
         # ??????????????30%??
@@ -490,11 +515,9 @@ class FactoryGUI(QMainWindow):
             "AI5 (3V3_LDO)",
             "AI6 (4V7_BOS)",
             "AI7 (3V3ANT)",
-            "AI7 (3V3ANT)"
-            # AI8 (IBL) - ignored
         ]
         self.voltage_specs = [5.0, 5.0, 3.3, 4.0, 3.3, 4.7, 3.2]  # AI7 changed to 3.2V
-        for i in range(7):  # Only 7 channels
+        for i in range(7):  # AI1-AI7
             self.volt_table.setItem(i, 0, QTableWidgetItem(channel_names[i]))
             self.volt_table.setItem(i, 1, QTableWidgetItem("-"))
             self.volt_table.setItem(i, 2, QTableWidgetItem("-"))
@@ -914,8 +937,8 @@ class FactoryGUI(QMainWindow):
             json_str = match.group(1)
             data = json.loads(json_str)
             
-            # 更新电压表格 (只处理前7个通道，忽略ch8)
-            for i in range(7):  # Only process first 7 channels, ignore ch8 (IBL)
+            # 更新电压表格 AI1-AI7（±5%）；ch8 (IBL) 忽略：治具 R65 DNP，IBL 以 DUT 自测为准
+            for i in range(7):
                 ch_key = f"ch{i+1}"
                 if ch_key in data:
                     voltage_mv = int(data[ch_key])
@@ -946,31 +969,6 @@ class FactoryGUI(QMainWindow):
                     self.volt_table.item(i, 2).setText(status)
                     self.volt_table.item(i, 2).setBackground(color)
 
-            # If K10 payload includes explicit ibl_mv (mV), use it to set AI8 (IBL) status
-            if "ibl_mv" in data:
-                try:
-                    ibl_mv = int(data.get("ibl_mv", 0))
-                    ibl_v = ibl_mv / 1000.0
-                    # update displayed voltage (override ch8 if needed)
-                    self.volt_table.item(7, 1).setText(f"{ibl_v:.3f}")
-
-                    # IBL 电压应在 2.2V - 2.5V 范围内 (2200mV - 2500mV)
-                    lower_m = 2200
-                    upper_m = 2500
-                    if ibl_mv == 0:
-                        status = "N/A"
-                        color = QColor(211, 211, 211)
-                    elif lower_m <= ibl_mv <= upper_m:
-                        status = "OK"
-                        color = QColor(144, 238, 144)
-                    else:
-                        status = "Out of Range"
-                        color = QColor(255, 182, 193)
-
-                    self.volt_table.item(7, 2).setText(status)
-                    self.volt_table.item(7, 2).setBackground(color)
-                except Exception:
-                    pass
             
             # 解析 IM 测试结果
             if "im_tested" in data and "im_pass" in data:
@@ -978,6 +976,11 @@ class FactoryGUI(QMainWindow):
                 im_pass = bool(data.get("im_pass", False))
                 if im_tested:
                     self.lbl_im.set_state(im_pass)
+
+            # plusV2: 解析 T6 测试结果（DUT IO36 翻转 -> 治具 IO6 计数）
+            if "t6_tested" in data and "t6_pass" in data:
+                if bool(data.get("t6_tested", False)):
+                    self.lbl_t6.set_state(bool(data.get("t6_pass", False)))
             
             # 收到治具的完整payload后，停止发送 !GUI_REQUEST_DATA
             if self._requesting_jig_data:
@@ -1149,10 +1152,6 @@ class FactoryGUI(QMainWindow):
             res.motion_mag = float(m.get("mag", 0.0))
         except Exception:
             res.motion_mag = 0.0
-        r = data.get("rs485", {}) or {}
-        res.rs485_pass = bool(r.get("pass", r.get("ok", False)))
-        res.rs485_written = int(r.get("written", -1) or -1)
-        res.rs485_rx_bytes = int(r.get("rx_bytes", 0) or 0)
         c = data.get("can", {}) or {}
         res.can_pass = bool(c.get("pass", c.get("ok", False)))
         try:
@@ -1165,12 +1164,21 @@ class FactoryGUI(QMainWindow):
             res.gnss_bytes = int(g.get("bytes", 0) or 0)
         except Exception:
             res.gnss_bytes = 0
-        b = data.get("battery", {}) or {}
-        res.battery_ok = bool(b.get("ok", False))
+        fl = data.get("flash", {}) or {}
+        res.flash_pass = bool(fl.get("pass", False))
+        res.flash_jedec = str(fl.get("jedec", ""))
         try:
-            res.battery_v = float(b.get("voltage", 0.0) or 0.0)
+            res.lid_level = int((data.get("lid", {}) or {}).get("level", -1))
         except Exception:
-            res.battery_v = 0.0
+            res.lid_level = -1
+        try:
+            res.tamper_level = int((data.get("tamper", {}) or {}).get("level", -1))
+        except Exception:
+            res.tamper_level = -1
+        tp = data.get("tamper", {}) or {}
+        res.tamper_tested = bool(tp.get("tested", False))
+        res.tamper_pass = bool(tp.get("pass", False))
+        res.t6_tested = bool((data.get("t6", {}) or {}).get("tested", False))
         
         # 解析 IGN 光耦测试结果
         ign = data.get("ign", {}) or {}
@@ -1186,8 +1194,7 @@ class FactoryGUI(QMainWindow):
         elif "ibl_mv" in data:
             # 旧格式: "ibl_mv": 2364（只有数值，需要自行判断）
             res.ibl_mv = int(data.get("ibl_mv", 0))
-            # IBL 电压应在 2.2V - 2.5V 范围内 (2200mV - 2500mV)
-            res.ibl_pass = 2200 <= res.ibl_mv <= 2500
+            res.ibl_pass = IBL_MIN_MV <= res.ibl_mv <= IBL_MAX_MV
 
         # 更新界面
         # self.lbl_overall.set_state(res.overall)  # Will be set after voltage check
@@ -1205,14 +1212,20 @@ class FactoryGUI(QMainWindow):
             self.lbl_iccid.setText("ICCID: -")
         self.lbl_motion.set_state(res.motion_ok)
         self.lbl_motion_mag.setText(f"mag={res.motion_mag:.3f}")
-        self.lbl_rs485.set_state(res.rs485_pass)
-        self.lbl_rs485_info.setText(f"written={res.rs485_written}, rx={res.rs485_rx_bytes}")
         self.lbl_can.set_state(res.can_pass)
         self.lbl_can_info.setText(f"state={res.can_state}")
         self.lbl_gnss.set_state(res.gnss_ok)
         self.lbl_gnss_info.setText(f"bytes={res.gnss_bytes}")
-        self.lbl_bat.set_state(res.battery_ok)
-        self.lbl_bat_v.setText(f"V={res.battery_v:.2f}V")
+        self.lbl_flash.set_state(res.flash_pass)
+        self.lbl_flash_info.setText(f"JEDEC={res.flash_jedec or '-'}")
+        lid_txt = {0: "0 (S1 pressed / closed)", 1: "1 (open)"}.get(res.lid_level, "N/A")
+        self.lbl_lid.setText(lid_txt)
+        if res.tamper_tested:
+            self.lbl_tamper.set_state(res.tamper_pass)
+        else:
+            self.lbl_tamper.set_state(False, "NOT TESTED")
+        self.lbl_tamper_info.setText(f"level={res.tamper_level}")
+        # T6 的 PASS/FAIL 由治具 payload (t6_pass) 设置，见 _parse_voltage_adc
         self.lbl_ign.set_state(res.ign_pass)  # 更新IGN光耦测试状态
 
         # 更新 IBL 测试状态
@@ -1223,7 +1236,7 @@ class FactoryGUI(QMainWindow):
         else:
             self.lbl_ibl_v.setText("V=N/A")
 
-        # IBL (IO2) from selftest payload (mV). PASS if within 2530mV ?5%.
+        # IBL (IO2) from selftest payload (mV). PASS if within IBL_MIN_MV ~ IBL_MAX_MV.
         # 保留旧的逻辑作为备用（兼容性）
         try:
             ibl_mv = data.get("ibl_mv", None)
@@ -1232,9 +1245,8 @@ class FactoryGUI(QMainWindow):
                 ibl_mv = int(ibl_mv)
                 ibl_v = ibl_mv / 1000.0
                 self.lbl_ibl_v.setText(f"V={ibl_v:.3f}V")
-                # IBL 电压应在 2.2V - 2.5V 范围内 (2200mV - 2500mV)
-                lower = 2200
-                upper = 2500
+                lower = IBL_MIN_MV
+                upper = IBL_MAX_MV
                 if ibl_mv == 0:
                     self.lbl_ibl.setText("N/A")
                     self.lbl_ibl.setStyleSheet("color: gray; font-weight: bold;")
@@ -1246,9 +1258,9 @@ class FactoryGUI(QMainWindow):
             pass
 
 
-        # 验证 7-CH Voltage 表格判断 OVERALL (忽略第8通道IBL)
+        # 验证 7-CH Voltage 表格判断 OVERALL；IBL 以 DUT 自测为准
         voltage_all_ok = True
-        for i in range(7):  # Only check first 7 channels, ignore AI8(IBL)
+        for i in range(7):
             status_item = self.volt_table.item(i, 2)
             if status_item:
                 status_text = status_item.text()
@@ -1259,16 +1271,27 @@ class FactoryGUI(QMainWindow):
                 voltage_all_ok = False
                 break
         
-        # 最终 OVERALL = selftest OVERALL AND 7-CH Voltage OVERALL
-        final_overall = res.overall and voltage_all_ok
+        # plusV2: IM 光耦（DUT IO0 翻转 -> 治具 IO12 检测）纳入 OVERALL
+        im_ok = (self.lbl_im.text() == "PASS")
+        # plusV2: T6_OUT（DUT IO36 翻转 -> 治具 IO6 检测）纳入 OVERALL
+        t6_ok = (self.lbl_t6.text() == "PASS")
+
+        # 最终 OVERALL = selftest OVERALL(含 TAMPER、IBL) AND 7-CH Voltage AND IM AND T6
+        final_overall = res.overall and voltage_all_ok and im_ok and t6_ok
         self.lbl_overall.set_state(final_overall)
         
         if not final_overall:
             reasons = []
             if not res.overall:
                 reasons.append("Selftest FAIL")
+                if not res.tamper_pass:
+                    reasons.append("TAMPER loop not PASS")
             if not voltage_all_ok:
                 reasons.append("Voltage NOT all OK")
+            if not im_ok:
+                reasons.append("IM Opto not PASS")
+            if not t6_ok:
+                reasons.append("T6_OUT not PASS")
             reason_str = ", ".join(reasons)
             self._append_log(f"[OVERALL] FAIL - Reason: {reason_str}\n")
         else:
@@ -1308,19 +1331,23 @@ class FactoryGUI(QMainWindow):
             iccid_text = self.lbl_iccid.text().replace("ICCID: ", "")
             motion_text = self.lbl_motion.text()
             motion_mag_text = self.lbl_motion_mag.text().replace("mag=", "")
-            rs485_text = self.lbl_rs485.text()
-            rs485_info_text = self.lbl_rs485_info.text()
             can_text = self.lbl_can.text()
             can_info_text = self.lbl_can_info.text()
             gnss_text = self.lbl_gnss.text()
             gnss_info_text = self.lbl_gnss_info.text()
-            battery_text = self.lbl_bat.text()
-            battery_v_text = self.lbl_bat_v.text().replace("V=", "").replace("V", "")
+            flash_text = self.lbl_flash.text()
+            flash_info_text = self.lbl_flash_info.text().replace("JEDEC=", "")
+            ibl_text = self.lbl_ibl.text()
+            ibl_v_text = self.lbl_ibl_v.text().replace("V=", "").replace("V", "")
+            lid_text = str(res.lid_level)
+            tamper_text = str(res.tamper_level)
+            tamper_loop_text = self.lbl_tamper.text()
+            t6_text = self.lbl_t6.text()
             ign_text = self.lbl_ign.text()
             im_text = self.lbl_im.text()
             
-            # 7-CH Voltage section: read parsed data from table (ignore AI8/IBL)
-            channel_names = ["5V_BUCK", "5V0", "3V3_AWS", "4V0", "3V3_LDO", "4V7_BOS", "3V3ANT"]  # 7 channels only
+            # 7-CH Voltage section（IBL 见 DUT 自测的 IBL / IBL_V 列）
+            channel_names = ["5V_BUCK", "5V0", "3V3_AWS", "4V0", "3V3_LDO", "4V7_BOS", "3V3ANT"]
             
             # Data row
             row = [
@@ -1331,20 +1358,24 @@ class FactoryGUI(QMainWindow):
                 eg915_text,
                 motion_text,
                 motion_mag_text,
-                rs485_text,
-                rs485_info_text,
                 can_text,
                 can_info_text,
                 gnss_text,
                 gnss_info_text,
-                battery_text,
-                battery_v_text,
+                flash_text,
+                flash_info_text,
+                ibl_text,
+                ibl_v_text,
                 ign_text,
-                im_text
+                im_text,
+                lid_text,
+                tamper_text,
+                tamper_loop_text,
+                t6_text
             ]
             
-            # Add 7-channel ADC voltage and status (ignore AI8/IBL)
-            for i in range(7):  # Only 7 channels
+            # Add 7-channel ADC voltage and status
+            for i in range(7):
                 v_item = self.volt_table.item(i, 1)
                 s_item = self.volt_table.item(i, 2)
                 v_text = v_item.text() if v_item else "-"
@@ -1353,7 +1384,9 @@ class FactoryGUI(QMainWindow):
                 row.append(s_text)
             
             # CSV file path
-            csv_path = os.path.join(os.path.dirname(__file__), 'test_results.csv')
+            # plusV2 列定义不同，写入独立文件，避免与旧版 test_results.csv 表头错位
+            # r3: 新增 TAMPER_Loop / T6_OUT 列，去掉 AI8(IBL_JIG) 列，换新文件避免旧表头错位
+            csv_path = os.path.join(os.path.dirname(__file__), 'test_results_plusV2_r3.csv')
             write_header = not os.path.exists(csv_path)
             
             with open(csv_path, 'a', newline='', encoding='utf-8') as f:
@@ -1363,9 +1396,11 @@ class FactoryGUI(QMainWindow):
                     header = [
                         'Time', 'IMEI', 'ICCID', 'Overall',
                         'EG915', 'Motion', 'Motion_Mag',
-                        'RS485', 'RS485_Info', 'CAN', 'CAN_Info',
-                        'GNSS', 'GNSS_Info', 'Battery', 'Battery_V',
-                        'IGN_Opto', 'IM_Opto'
+                        'CAN', 'CAN_Info',
+                        'GNSS', 'GNSS_Info', 'ExtFlash', 'Flash_JEDEC',
+                        'IBL', 'IBL_V',
+                        'IGN_Opto', 'IM_Opto', 'LID_Level', 'TAMPER_Level',
+                        'TAMPER_Loop', 'T6_OUT'
                     ]
                     #  8路ADC头路?起
                     for ch in channel_names:
@@ -1391,11 +1426,14 @@ class FactoryGUI(QMainWindow):
             "{\n"
             "  \"eg915_ok\": true,\n"
             "  \"motion\": { \"ok\": true, \"mag\": 1.237 },\n"
-            "  \"rs485\": { \"inited\": true, \"written\": 8, \"rx_bytes\": 8, \"pass\": true },\n"
             "  \"can\": { \"inited\": true, \"started\": true, \"state\": 1, \"pass\": true },\n"
             "  \"gnss\": { \"uart_ok\": true, \"bytes\": 64 },\n"
-            "  \"battery\": { \"ok\": true, \"voltage\": 3.97 },\n"
-            "  \"ign\": { \"tested\": true, \"pass\": true }\n"
+            "  \"flash\": { \"pass\": true, \"jedec\": \"EF4018\", \"id_ok\": true, \"rw_ok\": true },\n"
+            "  \"ibl\": { \"pass\": true, \"mv\": 2840 },\n"
+            "  \"ign\": { \"tested\": true, \"pass\": true },\n"
+            "  \"lid\": { \"level\": 1 },\n"
+            "  \"tamper\": { \"level\": 1, \"tested\": true, \"pass\": true },\n"
+            "  \"t6\": { \"tested\": false, \"toggling\": true }\n"
             "}\n"
         )
         self._append_log(demo)
@@ -1500,18 +1538,21 @@ class FactoryGUI(QMainWindow):
         self.lbl_motion.setText("-")
         self.lbl_motion.setStyleSheet("")
         self.lbl_motion_mag.setText("mag=0.000")
-        self.lbl_rs485.setText("-")
-        self.lbl_rs485.setStyleSheet("")
-        self.lbl_rs485_info.setText("-")
         self.lbl_can.setText("-")
         self.lbl_can.setStyleSheet("")
         self.lbl_can_info.setText("-")
         self.lbl_gnss.setText("-")
         self.lbl_gnss.setStyleSheet("")
         self.lbl_gnss_info.setText("-")
-        self.lbl_bat.setText("-")
-        self.lbl_bat.setStyleSheet("")
-        self.lbl_bat_v.setText("V=0.00V")
+        self.lbl_flash.setText("-")
+        self.lbl_flash.setStyleSheet("")
+        self.lbl_flash_info.setText("-")
+        self.lbl_lid.setText("-")
+        self.lbl_tamper.setText("-")
+        self.lbl_tamper.setStyleSheet("")
+        self.lbl_tamper_info.setText("-")
+        self.lbl_t6.setText("-")
+        self.lbl_t6.setStyleSheet("")
         self.lbl_ign.setText("-")
         self.lbl_ign.setStyleSheet("")
         self.lbl_im.setText("-")
@@ -1520,8 +1561,8 @@ class FactoryGUI(QMainWindow):
         self.lbl_ibl.setStyleSheet("")
         self.lbl_ibl_v.setText("V=N/A")
         
-        # 清空 7-CH Voltage 表格 (忽略AI8)
-        for i in range(7):  # Only 7 channels, ignore AI8(IBL)
+        # 清空 7-CH Voltage 表格
+        for i in range(7):
             self.volt_table.item(i, 1).setText("-")  # Voltage列
             # 重新创建 Status 列的项，恢复默认背景色（和 Voltage 列一样的深灰色）
             self.volt_table.setItem(i, 2, QTableWidgetItem("-"))
