@@ -80,6 +80,10 @@ def extract_json_blocks(buf: str):
 # plusV2 新治具: VBAT = AMS1117-ADJ 4.0V - SS14，实测约 3.9V
 # IBL = VBAT x 330k/(100k+330k) ≈ 2.99V；窗口对应 VBAT ≈ 3.6~4.1V
 # IBL 只由 DUT 自测(IO2)判定；治具 R65 DNP，GUI 不再显示 AI8
+# 治具请求：每轮发一次，12 s 未回包补发一次，25 s 判治具超时
+JIG_REQUEST_RESEND_MS = 12_000
+JIG_REQUEST_TIMEOUT_MS = 25_000
+
 IBL_MIN_MV = 2750
 IBL_MAX_MV = 3150
 
@@ -924,6 +928,18 @@ class FactoryGUI(QMainWindow):
             self._append_log(f"[CHIP_ID] Exception: {e}\n")
             QMessageBox.critical(self, "Exception", str(e))
 
+    def _flush_ctrl_input(self):
+        ser = self.ctrl_serial.ser
+        if not ser or not ser.is_open:
+            return
+        try:
+            ser.reset_input_buffer()
+            stale = self.ctrl_serial.read_lines()
+            if stale:
+                self._append_log("[JIG] Flushed stale output from previous round\n")
+        except Exception as e:
+            print(f"[JIG][DBG] flush ctrl input failed: {e}")
+
     def _parse_voltage_adc(self, text: str):
         """解析电压 ADC JSON 数据
         格式: VOLTAGE_ADC: {"ch1":4620,"ch2":0,...,"ch8":0}
@@ -1000,7 +1016,11 @@ class FactoryGUI(QMainWindow):
         if ctrl_chunk:
             self._append_log(ctrl_chunk)
             # 解析电压 ADC 数据 (VOLTAGE_ADC: {...})
-            self._parse_voltage_adc(ctrl_chunk)
+            # 只接收本轮正在等待的治具回包；其它时候到达的（上一轮残留、手动 !VOLTAGE）只记日志，不更新界面
+            if self._requesting_jig_data:
+                self._parse_voltage_adc(ctrl_chunk)
+            elif "VOLTAGE_ADC:" in ctrl_chunk:
+                self._append_log("[JIG] Ignored payload outside an active test round\n")
         
         # 从刷机口读取 DUT 输出（自测结果从这里来）
 
@@ -1027,7 +1047,8 @@ class FactoryGUI(QMainWindow):
             if not hasattr(self, "_last_jig_req_ms"):
                 self._last_jig_req_ms = 0
             now_ms = int(time.time() * 1000)
-            if now_ms - self._last_jig_req_ms >= 500:
+            # 每轮只发一次；治具一轮最长约 9 s（IM 5 s + T6 3 s + 读电压），12 s 未回包才补发一次
+            if now_ms - self._last_jig_req_ms >= JIG_REQUEST_RESEND_MS:
                 try:
                     self.ctrl_serial.ser.write(b"!GUI_REQUEST_DATA\n")
                     self.ctrl_serial.ser.flush()
@@ -1569,6 +1590,9 @@ class FactoryGUI(QMainWindow):
         
         print("[FLASH][DBG] Cleared previous test results and flags for new round")
         self._append_log("[FLASH] === New test round started ===\n")
+
+        # 清掉控制口里上一轮残留的治具输出，避免旧回包被当成本轮结果
+        self._flush_ctrl_input()
         
         # 重置进度条
         self.progress_bar.setValue(0)
@@ -1706,8 +1730,8 @@ class FactoryGUI(QMainWindow):
                             print("[FLASH][DBG] set _awaiting_result=True, ACK will be sent every 500ms")
                             # 同时向治具发送请求,让治具发送测试 payload
                             self._requesting_jig_data = True
-                            self._jig_request_deadline_ms = int(time.time() * 1000) + 20_000  # 治具请求20秒超时
-                            print("[FLASH][DBG] set _requesting_jig_data=True, will request jig data every 500ms")
+                            self._jig_request_deadline_ms = int(time.time() * 1000) + JIG_REQUEST_TIMEOUT_MS
+                            print("[FLASH][DBG] set _requesting_jig_data=True, request sent once (resend after 12 s)")
                             break
                         time.sleep(0.25)
                     
