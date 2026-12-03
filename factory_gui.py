@@ -206,7 +206,7 @@ class ProgressSignals(QObject):
 class FactoryGUI(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Roam Edge plusV2 Factory GUI")
+        self.setWindowTitle("Atlas+ Factory Selftest")
         # ?????????
         self.resize(980, 680)
 
@@ -1338,6 +1338,42 @@ class FactoryGUI(QMainWindow):
             # 保存CSV
             self._save_test_result_to_csv(res)
 
+    def _prepare_results_csv(self, header):
+        """返回结果文件路径 test_results.csv，并保证它的表头和当前列一致。
+
+        - 已有 test_results.csv 但表头不同（旧版列定义）：改名为
+          test_results_backup_<日期时间>.csv 保留，再新建；
+        - 还没有 test_results.csv、但有上一版的 test_results_plusV2_r3.csv 且表头相同：
+          直接改名沿用，之前的记录不丢。
+        """
+        import csv
+        from datetime import datetime
+
+        base = os.path.dirname(os.path.abspath(__file__))
+        csv_path = os.path.join(base, 'test_results.csv')
+
+        def read_header(path):
+            try:
+                with open(path, 'r', newline='', encoding='utf-8-sig') as f:
+                    return next(csv.reader(f), None)
+            except Exception:
+                return None
+
+        if os.path.exists(csv_path):
+            if read_header(csv_path) != header:
+                backup = os.path.join(
+                    base, f"test_results_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+                os.replace(csv_path, backup)
+                self._append_log(f"[CSV] Old test_results.csv has different columns, moved to {os.path.basename(backup)}\n")
+
+        if not os.path.exists(csv_path):
+            legacy = os.path.join(base, 'test_results_plusV2_r3.csv')
+            if os.path.exists(legacy) and read_header(legacy) == header:
+                os.replace(legacy, csv_path)
+                self._append_log("[CSV] Renamed test_results_plusV2_r3.csv to test_results.csv\n")
+
+        return csv_path
+
     def _save_test_result_to_csv(self, res: SelftestResult):
         """Save parsed test results to CSV file"""
         import csv
@@ -1405,30 +1441,28 @@ class FactoryGUI(QMainWindow):
                 row.append(s_text)
             
             # CSV file path
-            # plusV2 列定义不同，写入独立文件，避免与旧版 test_results.csv 表头错位
-            # r3: 新增 TAMPER_Loop / T6_OUT 列，去掉 AI8(IBL_JIG) 列，换新文件避免旧表头错位
-            csv_path = os.path.join(os.path.dirname(__file__), 'test_results_plusV2_r3.csv')
+            # 写入 test_results.csv；表头和当前列不一致时先备份旧文件（见 _prepare_results_csv）
+            header = [
+                'Time', 'IMEI', 'ICCID', 'Overall',
+                'EG915', 'Motion', 'Motion_Mag',
+                'CAN', 'CAN_Info',
+                'GNSS', 'GNSS_Info', 'ExtFlash', 'Flash_JEDEC',
+                'IBL', 'IBL_V',
+                'IGN_Opto', 'IM_Opto', 'LID_Level', 'TAMPER_Level',
+                'TAMPER_Loop', 'T6_OUT'
+            ]
+            for ch in channel_names:
+                header.append(f'{ch}_V')
+                header.append(f'{ch}_Status')
+
+            csv_path = self._prepare_results_csv(header)
             write_header = not os.path.exists(csv_path)
-            
+
             with open(csv_path, 'a', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 if write_header:
-                    # Header
-                    header = [
-                        'Time', 'IMEI', 'ICCID', 'Overall',
-                        'EG915', 'Motion', 'Motion_Mag',
-                        'CAN', 'CAN_Info',
-                        'GNSS', 'GNSS_Info', 'ExtFlash', 'Flash_JEDEC',
-                        'IBL', 'IBL_V',
-                        'IGN_Opto', 'IM_Opto', 'LID_Level', 'TAMPER_Level',
-                        'TAMPER_Loop', 'T6_OUT'
-                    ]
-                    #  8路ADC头路?起
-                    for ch in channel_names:
-                        header.append(f'{ch}_V')
-                        header.append(f'{ch}_Status')
                     writer.writerow(header)
-                
+
                 writer.writerow(row)
             
             self._append_log(f"[CSV] Test result saved to {csv_path}\n")
